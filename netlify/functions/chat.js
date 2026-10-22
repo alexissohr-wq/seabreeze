@@ -73,30 +73,69 @@ function buildTranscriptHtml(allMessages) {
   return html;
 }
 // ---- Lead owner -------------------------------------------------------------
-// Leads go to Jake, resolved from his email address so nobody has to look up a numeric
-// HubSpot owner id. Set HUBSPOT_OWNER_EMAIL in Netlify to hand leads to someone else
-// without touching this file. OWNER_ID_FALLBACK is used only if the lookup fails, so a
-// lead is never created unassigned.
+// HubSpot USER ids and OWNER ids are different numbers. The id shown in HubSpot's user
+// settings is the USER id; hubspot_owner_id needs the OWNER id. Handing the wrong one to
+// the API is a silent miss, so this tries several routes and records which one worked.
+//
+// Order: explicit owner id -> user id -> email -> last resort.
+// Every lead's note says which route was used and what id it produced, so a wrong
+// assignment can be diagnosed from the record itself instead of from server logs.
+const OWNER_ID_DIRECT = process.env.HUBSPOT_OWNER_ID || '';            // an OWNER id, used as-is
+const OWNER_USER_ID = process.env.HUBSPOT_OWNER_USER_ID || '160005201'; // Jake, per HubSpot user settings
 const OWNER_EMAIL = process.env.HUBSPOT_OWNER_EMAIL || 'jlindauer@seabreezelp.com';
-const OWNER_ID_FALLBACK = process.env.HUBSPOT_OWNER_ID || '160505838';
-var _ownerIdCache = null;
+const LAST_RESORT_OWNER_ID = process.env.HUBSPOT_FALLBACK_OWNER_ID || '160505838';
+var _ownerCache = null;
+async function hsGet(url, token) {
+  var r = await fetch(url, { headers: { 'Authorization': 'Bearer ' + token } });
+  var body = null;
+  try { body = await r.json(); } catch(e) { body = null; }
+  return { ok: r.ok, status: r.status, body: body };
+}
 async function resolveOwnerId(token) {
-  if (_ownerIdCache) return { id: _ownerIdCache, resolved: true };
+  if (_ownerCache) return _ownerCache;
+  var notes = [];
   try {
-    var r = await fetch('https://api.hubapi.com/crm/v3/owners/?email=' + encodeURIComponent(OWNER_EMAIL), { headers: { 'Authorization': 'Bearer ' + token } });
-    var d = await r.json();
-    if (d.results && d.results.length > 0 && d.results[0].id) {
-      _ownerIdCache = String(d.results[0].id); // cache successes only
-      console.log('Lead owner resolved:', OWNER_EMAIL, '->', _ownerIdCache);
-      return { id: _ownerIdCache, resolved: true };
+    if (OWNER_ID_DIRECT) {
+      var dr = await hsGet('https://api.hubapi.com/crm/v3/owners/' + encodeURIComponent(OWNER_ID_DIRECT), token);
+      if (dr.ok && dr.body && dr.body.id) {
+        _ownerCache = { id: String(dr.body.id), how: 'configured owner id', resolved: true };
+        console.log('Owner resolved by configured owner id ->', _ownerCache.id);
+        return _ownerCache;
+      }
+      notes.push('owner id ' + OWNER_ID_DIRECT + ' rejected (' + dr.status + ')');
     }
-    console.error('Owner lookup found nobody for', OWNER_EMAIL, '- using fallback', OWNER_ID_FALLBACK, '|', JSON.stringify(d).substring(0,200));
+    if (OWNER_USER_ID) {
+      var ur = await hsGet('https://api.hubapi.com/crm/v3/owners/' + encodeURIComponent(OWNER_USER_ID) + '?idProperty=userId', token);
+      if (ur.ok && ur.body && ur.body.id) {
+        _ownerCache = { id: String(ur.body.id), how: 'user id ' + OWNER_USER_ID, resolved: true };
+        console.log('Owner resolved by user id', OWNER_USER_ID, '->', _ownerCache.id);
+        return _ownerCache;
+      }
+      notes.push('user id ' + OWNER_USER_ID + ' did not resolve (' + ur.status + ')');
+      // The same number may itself be an owner id.
+      var ur2 = await hsGet('https://api.hubapi.com/crm/v3/owners/' + encodeURIComponent(OWNER_USER_ID), token);
+      if (ur2.ok && ur2.body && ur2.body.id) {
+        _ownerCache = { id: String(ur2.body.id), how: 'that number used as an owner id', resolved: true };
+        console.log('Owner resolved by treating', OWNER_USER_ID, 'as an owner id ->', _ownerCache.id);
+        return _ownerCache;
+      }
+      notes.push('not an owner id either (' + ur2.status + ')');
+    }
+    if (OWNER_EMAIL) {
+      var er = await hsGet('https://api.hubapi.com/crm/v3/owners/?email=' + encodeURIComponent(OWNER_EMAIL), token);
+      if (er.ok && er.body && er.body.results && er.body.results.length > 0 && er.body.results[0].id) {
+        _ownerCache = { id: String(er.body.results[0].id), how: 'email ' + OWNER_EMAIL, resolved: true };
+        console.log('Owner resolved by email', OWNER_EMAIL, '->', _ownerCache.id);
+        return _ownerCache;
+      }
+      notes.push('email ' + OWNER_EMAIL + ' found no owner (' + er.status + ')');
+    }
   } catch(e) {
-    console.error('Owner lookup failed:', e.message, '- using fallback', OWNER_ID_FALLBACK);
+    notes.push('lookup threw: ' + e.message);
   }
-  // Fall back so a lead is never created unassigned, but say so in the note too - a silent
-  // fallback is how these leads ended up with the wrong owner in the first place.
-  return { id: OWNER_ID_FALLBACK, resolved: false };
+  console.error('OWNER LOOKUP FAILED - falling back to', LAST_RESORT_OWNER_ID, '|', notes.join('; '));
+  // Not cached: a transient failure must not pin the wrong owner for the life of the container.
+  return { id: LAST_RESORT_OWNER_ID, how: 'FALLBACK - ' + notes.join('; '), resolved: false };
 }
 
 // ---- Source marker for HubSpot alerting -------------------------------------
@@ -181,8 +220,11 @@ async function syncToHubSpot(lead, token, allMessages) {
     if (lead.summary) {
       note += '<br><br><strong>What they need</strong><br>' + esc(lead.summary).split('\n').join('<br>');
     }
+    note += '<br><br><strong>Lead assignment</strong><br>Tank set the owner to HubSpot owner id ' + esc(OWNER_ID) + ', resolved by ' + esc(owner.how) + '.';
     if (!owner.resolved) {
-      note += '<br><br><strong>Check lead assignment</strong><br>Could not find a HubSpot user for ' + esc(OWNER_EMAIL) + ', so this was assigned to the fallback owner instead. Someone should fix the owner email or the HubSpot user.';
+      note += '<br><strong>This is the fallback owner, not the intended one.</strong> The owner lookup failed - fix the owner id, user id or email in the Netlify settings.';
+    } else {
+      note += '<br>If this lead is showing a different owner in HubSpot, something in HubSpot reassigned it after Tank created it.';
     }
     var transcript = buildTranscriptHtml(allMessages);
     if (transcript) {
@@ -208,5 +250,4 @@ async function syncToHubSpot(lead, token, allMessages) {
     return 'lead_created';
   } catch(e) { console.error('HubSpot error:', e.message); return 'hubspot_error'; }
 }
- 
  

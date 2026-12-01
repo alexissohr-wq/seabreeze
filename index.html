@@ -25,7 +25,7 @@ async function api(m){ch.push({role:"user",content:m});var r=await fetch("/.netl
 async function run(text){if(!text||!text.trim()||busy)return;msg(text,"user");C.innerHTML="";lock(true);spin();
 try{var res=await api(text);unspin();msg(fmt(res),"bot");
 var lo=res.toLowerCase();
-if(lo.indexOf("within the hour")>-1||lo.indexOf("next business day")>-1){chips([{l:"Ask another question"},{l:"Thank you",s:"csky"}]);}
+if(lo.indexOf("contact you shortly")>-1||lo.indexOf("within the hour")>-1||lo.indexOf("next business day")>-1){chips([{l:"Ask another question"},{l:"Thank you",s:"csky"}]);}
 else if(lo.indexOf("forklift")>-1||lo.indexOf("cylinder exchange")>-1){chips([{l:"Commercial inquiry",s:"csky"},{l:"More info"}]);}
 else if(ch.length<=2){chips([{l:"Check my service area"},{l:"What size tank do I need?"},{l:"I need a delivery",s:"csand"},{l:"Commercial inquiry",s:"csky"}]);}
 }catch(e){unspin();var ed=document.createElement("div");ed.className="err";ed.textContent="Something went wrong. Please try again.";M.appendChild(ed);M.scrollTop=M.scrollHeight;ch.pop();}
